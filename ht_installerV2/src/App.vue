@@ -14,6 +14,7 @@ type PackageInfo = {
   downloadUrl: string;
   features: string;
   fileSize: string;
+  fileHash?: string | null;
   createdAt: string;
   isActive: boolean;
   isTest: boolean;
@@ -39,7 +40,7 @@ type BootstrapData = {
 };
 
 type InstallEvent = {
-  kind: "status" | "progress" | "log" | "done" | "error";
+  kind: "status" | "progress" | "log";
   message: string;
   progress: number;
 };
@@ -80,9 +81,10 @@ const statusText = ref("正在初始化安装器...");
 const progress = ref(0);
 const logs = ref<string[]>([]);
 const activeStep = ref(0);
-const maxStep = ref(0);
-const installFinished = ref(false);
+const closing = ref(false);
+const directoryLocked = computed(() => Boolean(installed.value.msi?.installPath));
 const installFailed = ref(false);
+const refreshFailed = ref(false);
 
 const steps = ["初始化", "选择安装", "许可确认", "安装进度", "完成"];
 
@@ -131,9 +133,9 @@ const packageRelation = computed(() => {
     return `已检测到 ${current.packageType.toUpperCase()} ${current.version}，本次将更新。`;
   }
   if (comparison < 0) {
-    return `已检测到 ${current.packageType.toUpperCase()} ${current.version}，本次将降级。`;
+    return `已检测到 ${current.packageType.toUpperCase()} ${current.version}，已安装版本较新，请选择相同或更高的版本。`;
   }
-  return `已检测到 ${current.packageType.toUpperCase()} ${current.version}，本次将重新安装。`;
+  return `已检测到 ${current.packageType.toUpperCase()} ${current.version}，本次将修复或重新安装。`;
 });
 
 const installedSummary = computed(() => {
@@ -143,25 +145,44 @@ const installedSummary = computed(() => {
   return items.join(" / ");
 });
 
+const downgrade = computed(() => Boolean(selectedInstalled.value && selectedPackage.value &&
+  compareVersions(selectedPackage.value.version, selectedInstalled.value.version) < 0));
+
 const canContinueSelection = computed(() =>
-  Boolean(selectedPackage.value && (!busy.value || activeStep.value < 3)),
+  Boolean(selectedPackage.value && !busy.value && !loading.value && !downgrade.value &&
+    (selectedType.value !== "msi" || installDir.value.trim())),
 );
 
-const canStartInstall = computed(() =>
-  Boolean(selectedPackage.value && licenseAccepted.value && !busy.value && !loading.value),
-);
+const canStartInstall = computed(() => canContinueSelection.value && licenseAccepted.value);
 
-watch(selectedVersion, () => {
-  if (!availableTypes.value.includes(selectedType.value)) {
-    selectedType.value = availableTypes.value[0] ?? "msix";
+watch(availableTypes, (types) => {
+  if (!types.includes(selectedType.value)) {
+    selectedType.value = types[0] ?? "msix";
   }
 });
+
+function updateInstalled(data: InstalledApps) {
+  installed.value = data;
+  if (data.msi?.installPath) installDir.value = data.msi.installPath;
+}
+
+function returnToSelection() {
+  if (busy.value || loading.value) return;
+  activeStep.value = 1;
+  licenseAccepted.value = false;
+  progress.value = 0;
+  statusText.value = "请选择安装包。";
+}
 
 onMounted(async () => {
   const unlisten = await listen<InstallEvent>("install-event", (event) => {
     handleInstallEvent(event.payload);
   });
+  const unlistenClose = await listen("install-close-blocked", () => {
+    appendLog("正在安装，请等待安装完成后再退出。");
+  });
   window.addEventListener("beforeunload", () => {
+    void unlistenClose();
     void unlisten();
   });
   await loadBootstrap();
@@ -171,7 +192,6 @@ async function loadBootstrap() {
   loading.value = true;
   busy.value = true;
   activeStep.value = 0;
-  maxStep.value = 0;
   statusText.value = "正在获取安装包列表并检测现有安装...";
   try {
     const data = await invoke<BootstrapData>("bootstrap");
@@ -181,11 +201,11 @@ async function loadBootstrap() {
     isAdmin.value = data.isAdmin;
     vcRedistInstalled.value = data.vcRedistInstalled;
     selectedVersion.value = versions.value[0] ?? "";
-    selectedType.value = availableTypes.value.includes("msix") ? "msix" : availableTypes.value[0] ?? "msix";
+    const preferred = data.installed.msi && !data.installed.msix ? "msi" : "msix";
+    selectedType.value = availableTypes.value.includes(preferred) ? preferred : availableTypes.value[0] ?? preferred;
     statusText.value = `已加载 ${data.packages.length} 个安装包。`;
     appendLog("初始化完成。");
     activeStep.value = 1;
-    maxStep.value = 1;
   } catch (error) {
     statusText.value = "初始化失败。";
     appendLog(String(error));
@@ -196,18 +216,23 @@ async function loadBootstrap() {
 }
 
 async function refreshAll() {
+  if (loading.value || busy.value) return;
   loading.value = true;
   statusText.value = "正在刷新安装信息...";
   try {
-    packages.value = await invoke<PackageInfo[]>("refresh_packages");
-    installed.value = await invoke<InstalledApps>("refresh_installed");
-    if (!selectedVersion.value) {
+    const [list, apps] = await Promise.all([
+      invoke<PackageInfo[]>("refresh_packages"),
+      invoke<InstalledApps>("refresh_installed"),
+    ]);
+    packages.value = list;
+    updateInstalled(apps);
+    if (!versions.value.includes(selectedVersion.value)) {
       selectedVersion.value = versions.value[0] ?? "";
     }
     statusText.value = "刷新完成。";
     appendLog("已刷新安装包与本机安装状态。");
   } catch (error) {
-    statusText.value = "刷新失败。";
+    statusText.value = "刷新失败，保留原有列表。";
     appendLog(String(error));
   } finally {
     loading.value = false;
@@ -215,76 +240,96 @@ async function refreshAll() {
 }
 
 async function chooseInstallDir() {
-  const selected = await open({
-    directory: true,
-    multiple: false,
-    defaultPath: installDir.value || undefined,
-    title: "选择 MSI 安装目录",
-  });
-  if (typeof selected === "string") {
-    installDir.value = selected;
+  if (directoryLocked.value || loading.value || busy.value) return;
+  try {
+    const selected = await open({
+      directory: true,
+      multiple: false,
+      defaultPath: installDir.value || undefined,
+      title: "选择 MSI 安装目录",
+    });
+    if (typeof selected === "string" && !directoryLocked.value) {
+      installDir.value = selected;
+    }
+  } catch (error) {
+    statusText.value = "无法打开目录选择器，请手动输入路径。";
+    appendLog(String(error));
   }
 }
 
 function goToLicense() {
-  activeStep.value = 2;
-  maxStep.value = Math.max(maxStep.value, 2);
+  if (canContinueSelection.value) activeStep.value = 2;
 }
 
 async function startInstall() {
   const target = selectedPackage.value;
-  if (!target) {
+  if (!target || !canStartInstall.value || activeStep.value !== 2) {
     return;
   }
   if (target.packageType === "msix" && !isAdmin.value) {
     const relaunch = confirm("MSIX 证书安装需要管理员权限。是否现在以管理员身份重新启动安装器？");
     if (relaunch) {
-      await invoke("relaunch_as_admin");
+      busy.value = true;
+      try {
+        await invoke("relaunch_as_admin");
+        busy.value = false;
+        await closeApp();
+      } catch (error) {
+        statusText.value = "未能以管理员身份重启。";
+        appendLog(String(error));
+        alert(String(error));
+      } finally {
+        busy.value = false;
+      }
     }
     return;
   }
   const installedInfo = selectedInstalled.value;
-  if (installedInfo && target.packageType === "msix" && compareVersions(target.version, installedInfo.version) < 0) {
-    alert(`已安装 MSIX ${installedInfo.version}，不能安装更低版本 ${target.version}。`);
-    return;
-  }
   if (installedInfo && !confirm(`${packageRelation.value}\n\n用户数据将保留。是否继续？`)) {
     return;
   }
 
   busy.value = true;
-  installFinished.value = false;
   installFailed.value = false;
+  refreshFailed.value = false;
   progress.value = 0;
   activeStep.value = 3;
-  maxStep.value = 3;
   statusText.value = "准备下载安装包...";
   try {
-    await invoke("install_package", {
+    const message = await invoke<string>("install_package", {
       request: {
         package: target,
         installDir: installDir.value,
       },
     });
-    installed.value = await invoke<InstalledApps>("refresh_installed");
+    progress.value = 1;
+    statusText.value = message;
+    appendLog(message);
+    try {
+      updateInstalled(await invoke<InstalledApps>("refresh_installed"));
+    } catch (error) {
+      refreshFailed.value = true;
+      appendLog("安装已完成，但刷新本机版本失败。" + String(error));
+    }
   } catch (error) {
     installFailed.value = true;
     statusText.value = "安装失败。";
     appendLog(String(error));
   } finally {
     busy.value = false;
-    installFinished.value = true;
     activeStep.value = 4;
-    maxStep.value = 4;
   }
 }
 
 async function installVcRedist() {
+  if (busy.value || closing.value) return;
   busy.value = true;
   progress.value = 0;
   statusText.value = "正在准备安装 VC++ 运行库...";
   try {
-    await invoke("install_vc_redist");
+    statusText.value = await invoke<string>("install_vc_redist");
+    appendLog(statusText.value);
+    progress.value = 1;
     vcRedistInstalled.value = true;
   } catch (error) {
     statusText.value = "VC++ 运行库安装失败。";
@@ -295,7 +340,16 @@ async function installVcRedist() {
 }
 
 async function closeApp() {
-  await getCurrentWindow().close();
+  if (busy.value || closing.value) return;
+  closing.value = true;
+  try {
+    await getCurrentWindow().close();
+  } catch (error) {
+    statusText.value = "关闭窗口失败，请使用右上角的关闭按钮。";
+    appendLog(String(error));
+  } finally {
+    closing.value = false;
+  }
 }
 
 function handleInstallEvent(event: InstallEvent) {
@@ -307,15 +361,6 @@ function handleInstallEvent(event: InstallEvent) {
   if (event.kind === "status") {
     statusText.value = event.message;
     return;
-  }
-  if (event.kind === "done") {
-    progress.value = 1;
-    statusText.value = event.message;
-    appendLog(event.message);
-    return;
-  }
-  if (event.kind === "error") {
-    installFailed.value = true;
   }
   appendLog(event.message);
 }
@@ -345,8 +390,8 @@ function appendLog(message: string) {
 }
 
 function compareVersions(left: string, right: string) {
-  const leftParts = left.split(".").map((part) => Number.parseInt(part, 10) || 0);
-  const rightParts = right.split(".").map((part) => Number.parseInt(part, 10) || 0);
+  const leftParts = left.trim().replace(/^v/i, "").split(".").map((part) => Number.parseInt(part, 10) || 0);
+  const rightParts = right.trim().replace(/^v/i, "").split(".").map((part) => Number.parseInt(part, 10) || 0);
   const length = Math.max(leftParts.length, rightParts.length);
   for (let index = 0; index < length; index += 1) {
     const leftValue = leftParts[index] ?? 0;
@@ -379,8 +424,8 @@ function compareVersions(left: string, right: string) {
           class="step-button"
           :appearance="index === activeStep ? 'accent' : 'stealth'"
           type="button"
-          :disabled="index > maxStep || busy"
-          @click="activeStep = index"
+          :disabled="index !== 1 || activeStep < 2 || busy || loading"
+          @click="returnToSelection"
         >
           <span class="step-index" :class="{ complete: index < activeStep }">{{ index + 1 }}</span>
           {{ step }}
@@ -402,7 +447,8 @@ function compareVersions(left: string, right: string) {
             <h2>正在初始化和检测安装</h2>
             <p>正在获取可用安装包，并检测本机已安装的 MSI / MSIX 版本。</p>
           </div>
-          <fluent-progress></fluent-progress>
+          <fluent-progress v-if="loading"></fluent-progress>
+          <p v-else class="callout warning">{{ logs[logs.length - 1] }}</p>
           <div class="actions">
             <fluent-button appearance="outline" type="button" :disabled="loading" @click="loadBootstrap">
               重试
@@ -443,32 +489,26 @@ function compareVersions(left: string, right: string) {
             </div>
 
             <label v-if="selectedType === 'msi'" class="field wide">
-              <span>MSI 安装路径</span>
+              <span>MSI 安装路径{{ directoryLocked ? "（升级和修复沿用原目录）" : "" }}</span>
               <div class="path-row">
                 <fluent-text-field
                   class="full-control"
                   appearance="outline"
                   :value="installDir"
-                  :disabled="busy"
+                  :disabled="busy || loading || directoryLocked"
                   spellcheck="false"
                   @input="onInstallDirInput"
                 ></fluent-text-field>
-                <fluent-button appearance="outline" type="button" :disabled="busy" @click="chooseInstallDir">
+                <fluent-button appearance="outline" type="button" :disabled="busy || loading || directoryLocked" @click="chooseInstallDir">
                   浏览
                 </fluent-button>
               </div>
             </label>
           </div>
 
-          <section class="callout" :class="{ warning: selectedType === 'msix' && !isAdmin }">
-            <strong>{{ selectedType === "msix" && !isAdmin ? "需要管理员权限" : "安装状态检测" }}</strong>
-            <p>
-              {{
-                selectedType === "msix" && !isAdmin
-                  ? "MSIX 需要导入证书，请以管理员身份运行安装器。"
-                  : packageRelation
-              }}
-            </p>
+          <section class="callout" :class="{ warning: downgrade || (selectedType === 'msix' && !isAdmin) }">
+            <strong>{{ selectedType === "msix" && !isAdmin ? "安装 MSIX 证书需要管理员权限" : "安装状态检测" }}</strong>
+            <p>{{ packageRelation }}</p>
           </section>
 
           <section class="meta-grid">
@@ -504,7 +544,7 @@ function compareVersions(left: string, right: string) {
             我已阅读并同意许可及安装操作说明
           </fluent-checkbox>
           <div class="actions">
-            <fluent-button appearance="outline" type="button" :disabled="busy" @click="activeStep = 1">
+            <fluent-button appearance="outline" type="button" :disabled="busy" @click="returnToSelection">
               上一步
             </fluent-button>
             <fluent-button appearance="accent" type="button" :disabled="!canStartInstall" @click="startInstall">
@@ -524,7 +564,7 @@ function compareVersions(left: string, right: string) {
             <strong>{{ Math.round(progress * 100) }}%</strong>
           </div>
           <div class="log-list">
-            <p v-for="line in logs" :key="line">{{ line }}</p>
+            <p v-for="(line, index) in logs" :key="index">{{ line }}</p>
           </div>
         </section>
 
@@ -536,19 +576,19 @@ function compareVersions(left: string, right: string) {
           </div>
           <section class="callout" :class="{ warning: installFailed }">
             <strong>{{ installFailed ? "请查看日志" : "可以退出安装器" }}</strong>
-            <p>{{ installFailed ? "安装过程中发生错误，下面保留了最近日志。" : installedSummary }}</p>
+            <p>{{ installFailed ? "安装过程中发生错误，下面保留了最近日志。" : refreshFailed ? "安装已完成，暂时无法刷新本机版本。" : installedSummary }}</p>
           </section>
           <div class="log-list">
-            <p v-for="line in logs" :key="line">{{ line }}</p>
+            <p v-for="(line, index) in logs" :key="index">{{ line }}</p>
           </div>
           <div class="actions">
             <fluent-button v-if="!vcRedistInstalled && !installFailed" appearance="outline" type="button" :disabled="busy" @click="installVcRedist">
               安装 VC++ 运行库
             </fluent-button>
-            <fluent-button v-if="installFailed" appearance="outline" type="button" :disabled="busy" @click="activeStep = 1">
+            <fluent-button v-if="installFailed" appearance="outline" type="button" :disabled="busy" @click="returnToSelection">
               返回修改
             </fluent-button>
-            <fluent-button appearance="accent" type="button" @click="closeApp">
+            <fluent-button appearance="accent" type="button" :disabled="busy || closing" @click="closeApp">
               退出
             </fluent-button>
           </div>
@@ -744,7 +784,9 @@ fluent-card {
 .page {
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 16px;
+  box-sizing: border-box;
+  overflow-y: auto;
   height: 100%;
   min-height: 0;
   padding: 26px;
@@ -843,7 +885,7 @@ fluent-card {
 .features {
   display: grid;
   gap: 8px;
-  min-height: 0;
+  min-height: 48px;
 }
 
 .features p {
@@ -888,6 +930,7 @@ fluent-card {
 }
 
 .log-list p {
+  overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
 
@@ -915,9 +958,9 @@ fluent-card {
     padding: 18px;
   }
 
-  .form-grid,
-  .meta-grid {
-    grid-template-columns: 1fr;
+  .page {
+    padding: 18px;
+    gap: 12px;
   }
 }
 </style>

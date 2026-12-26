@@ -1,10 +1,14 @@
-﻿use reqwest::blocking::Client;
+mod msi;
+
+use reqwest::blocking::Client;
 use reqwest::header::{CONTENT_LENGTH, RANGE, USER_AGENT};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -23,6 +27,8 @@ struct PackageInfo {
     download_url: String,
     features: String,
     file_size: String,
+    #[serde(default)]
+    file_hash: Option<String>,
     created_at: String,
     is_active: bool,
     is_test: bool,
@@ -34,6 +40,8 @@ struct InstalledInfo {
     package_type: String,
     version: String,
     install_path: String,
+    #[serde(default)]
+    product_code: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +64,7 @@ struct ApiPackage {
     download_url: Option<String>,
     features: Option<String>,
     file_size: Option<String>,
+    file_hash: Option<String>,
     created_at: Option<String>,
     is_active: Option<bool>,
     is_test: Option<bool>,
@@ -91,7 +100,7 @@ async fn bootstrap() -> Result<BootstrapData, String> {
     tauri::async_runtime::spawn_blocking(|| {
         Ok(BootstrapData {
             packages: fetch_packages()?,
-            installed: detect_installed_apps(),
+            installed: detect_installed_apps()?,
             default_install_dir: default_install_dir(),
             is_admin: is_running_as_admin(),
             vc_redist_installed: is_vc_redist_x64_installed(),
@@ -110,53 +119,62 @@ async fn refresh_packages() -> Result<Vec<PackageInfo>, String> {
 
 #[tauri::command]
 async fn refresh_installed() -> Result<InstalledApps, String> {
-    tauri::async_runtime::spawn_blocking(|| Ok(detect_installed_apps()))
+    tauri::async_runtime::spawn_blocking(detect_installed_apps)
         .await
         .map_err(|error| error.to_string())?
 }
 
+static INSTALLING: AtomicBool = AtomicBool::new(false);
+
+struct InstallGuard;
+impl InstallGuard {
+    fn acquire() -> Result<Self, String> {
+        INSTALLING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Self)
+            .map_err(|_| "安装正在进行，请稍候。".to_string())
+    }
+}
+impl Drop for InstallGuard {
+    fn drop(&mut self) {
+        INSTALLING.store(false, Ordering::Release);
+    }
+}
+
 #[tauri::command]
 async fn install_package(app: AppHandle, request: InstallRequest) -> Result<String, String> {
-    let worker_app = app.clone();
+    let guard = InstallGuard::acquire()?;
     tauri::async_runtime::spawn_blocking(move || {
-        install_package_inner(&worker_app, request).map_err(|error| {
-            emit(&worker_app, "error", &format!("安装失败：{error}"), 0.0);
-            error
-        })
+        let _guard = guard;
+        install_package_inner(&app, request)
     })
     .await
-    .map_err(|error| error.to_string())??;
-
-    let message = "安装流程已完成。".to_string();
-    emit(&app, "done", &message, 1.0);
-    Ok(message)
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 async fn install_vc_redist(app: AppHandle) -> Result<String, String> {
-    let worker_app = app.clone();
+    let guard = InstallGuard::acquire()?;
     tauri::async_runtime::spawn_blocking(move || {
-        install_vc_redist_inner(&worker_app).map_err(|error| {
-            emit(&worker_app, "error", &format!("VC++ 运行库安装失败：{error}"), 0.0);
-            error
-        })
+        let _guard = guard;
+        install_vc_redist_inner(&app)
     })
     .await
-    .map_err(|error| error.to_string())??;
-
-    let message = "VC++ 运行库安装完成。".to_string();
-    emit(&app, "done", &message, 1.0);
-    Ok(message)
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn relaunch_as_admin() -> Result<(), String> {
-    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-    let script = format!(
-        "Start-Process -FilePath {} -Verb RunAs",
-        quote_ps_arg(&executable.to_string_lossy())
-    );
-    run_powershell_script(&script).map(|_| ())
+async fn relaunch_as_admin() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+        run_script(
+            "Start-Process -FilePath $env:HUTAO_INSTALLER -Verb RunAs",
+            &[("HUTAO_INSTALLER", &executable)],
+        )
+        .map(|_| ())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn fetch_packages() -> Result<Vec<PackageInfo>, String> {
@@ -186,12 +204,16 @@ fn fetch_packages() -> Result<Vec<PackageInfo>, String> {
             if !is_active || !matches!(package_type.as_str(), "msix" | "msi") {
                 return None;
             }
+            let version = item.version?;
+            version_key(&version)?;
+            let download_url = item.download_url.filter(|url| !url.trim().is_empty())?;
             Some(PackageInfo {
-                version: item.version.unwrap_or_default(),
+                version,
                 package_type,
-                download_url: item.download_url.unwrap_or_default(),
+                download_url,
                 features: item.features.unwrap_or_default(),
                 file_size: item.file_size.unwrap_or_default(),
+                file_hash: item.file_hash,
                 created_at: item.created_at.unwrap_or_default(),
                 is_active,
                 is_test: item.is_test.unwrap_or(false),
@@ -212,34 +234,52 @@ fn fetch_packages() -> Result<Vec<PackageInfo>, String> {
     Ok(packages)
 }
 
-fn install_package_inner(app: &AppHandle, request: InstallRequest) -> Result<(), String> {
-    if request.package.download_url.trim().is_empty() {
-        return Err("安装包下载地址为空。".to_string());
+fn install_package_inner(app: &AppHandle, request: InstallRequest) -> Result<String, String> {
+    let package = request.package;
+    if !package.is_active
+        || package.download_url.trim().is_empty()
+        || version_key(&package.version).is_none()
+    {
+        return Err("安装包信息无效，请刷新安装包列表。".into());
     }
-    if request.package.package_type == "msix" && !is_running_as_admin() {
-        return Err("MSIX 证书安装需要管理员权限，请以管理员身份重新启动安装器。".to_string());
-    }
-
-    let work_dir = make_temp_dir("snap_hutao_installer")?;
-    let result = (|| {
-        let file_name = request
-            .package
-            .download_url
-            .split('/')
-            .last()
-            .filter(|value| !value.is_empty())
-            .unwrap_or("snap-hutao-package.bin");
-        let download_path = work_dir.join(file_name);
-
-        download_with_fallback(app, &request.package.download_url, &download_path, DOWNLOAD_THREADS)?;
-        match request.package.package_type.as_str() {
-            "msix" => install_msix_zip(app, &download_path, &work_dir),
-            "msi" => install_msi(app, &download_path, &request.install_dir),
-            other => Err(format!("不支持的包类型：{other}")),
+    let folder = match package.package_type.as_str() {
+        "msi" => Some(msi::directory(&request.install_dir)?),
+        "msix" => {
+            if !is_running_as_admin() {
+                return Err("MSIX 证书安装需要管理员权限，请以管理员身份重新启动安装器。".into());
+            }
+            if detect_msix_install()
+                .is_some_and(|app| version_key(&app.version) > version_key(&package.version))
+            {
+                return Err("本机已安装更高版本的 MSIX，无法降级。".into());
+            }
+            None
         }
-    })();
-    let _ = fs::remove_dir_all(&work_dir);
-    result
+        other => return Err(format!("不支持的包类型：{other}")),
+    };
+    let work = make_temp_dir("snap_hutao_installer")?;
+    let download = work.path().join("package.bin");
+    download_with_fallback(app, &package.download_url, &download, DOWNLOAD_THREADS)?;
+    verify_hash(&download, package.file_hash.as_deref())?;
+    if let Some(folder) = folder {
+        msi::install(app, &download, work.path(), &folder, &package.version)
+    } else {
+        install_msix_zip(app, &download, work.path())?;
+        Ok("MSIX 安装完成。".into())
+    }
+}
+
+fn verify_hash(path: &Path, expected: Option<&str>) -> Result<(), String> {
+    let Some(expected) = expected.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(());
+    };
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let mut hash = Sha256::new();
+    io::copy(&mut file, &mut hash).map_err(|e| e.to_string())?;
+    if !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(expected) {
+        return Err("安装包 SHA-256 校验失败，请刷新列表后重新下载。".into());
+    }
+    Ok(())
 }
 
 fn install_msix_zip(app: &AppHandle, zip_path: &Path, work_dir: &Path) -> Result<(), String> {
@@ -260,131 +300,60 @@ fn install_msix_zip(app: &AppHandle, zip_path: &Path, work_dir: &Path) -> Result
 
     emit(app, "log", &format!("证书：{}", cert_path.display()), 1.0);
     emit(app, "log", &format!("MSIX：{}", msix_path.display()), 1.0);
-    install_msix_certificate(app, &cert_path)?;
-
-    emit(app, "status", "正在安装 MSIX...", 1.0);
-    run_powershell_args(&[
-        "Add-AppxPackage",
-        "-Path",
-        &msix_path.to_string_lossy(),
-        "-ForceApplicationShutdown",
-    ])
+    emit(app, "status", "正在核验证书并安装 MSIX...", 1.0);
+    run_script(
+        include_str!("install-msix.ps1"),
+        &[("HUTAO_CERT", &cert_path), ("HUTAO_MSIX", &msix_path)],
+    )
     .map(|_| ())
 }
 
-fn install_msix_certificate(app: &AppHandle, cert_path: &Path) -> Result<(), String> {
-    let stores = [
-        ("本地计算机的受信任根证书颁发机构", "Cert:\\LocalMachine\\Root"),
-        ("本地计算机的受信任人", "Cert:\\LocalMachine\\TrustedPeople"),
-    ];
-
-    for (display_name, store_location) in stores {
-        emit(app, "status", &format!("正在安装证书到{display_name}..."), 1.0);
-        emit(app, "log", &format!("导入证书到 {store_location}"), 1.0);
-        run_powershell_args(&[
-            "Import-Certificate",
-            "-FilePath",
-            &cert_path.to_string_lossy(),
-            "-CertStoreLocation",
-            store_location,
-        ])?;
-    }
-    Ok(())
-}
-
-fn install_msi(app: &AppHandle, msi_path: &Path, install_dir: &str) -> Result<(), String> {
-    let requested_path = PathBuf::from(install_dir);
-    fs::create_dir_all(&requested_path).map_err(|error| format!("创建安装目录失败：{error}"))?;
-    let install_path = normalize_windows_path(&requested_path);
-    let install_folder = format_msi_directory_property(&install_path);
-    let log_path = make_temp_file_path("snap_hutao_msi", "log")?;
-
-    emit(app, "status", "正在运行 MSI 安装程序...", 1.0);
-    emit(app, "log", &format!("安装路径：{}", install_path.display()), 1.0);
-    emit(app, "log", &format!("MSI 日志：{}", log_path.display()), 1.0);
-
-    let script = format!(
-        r#"
-$msi = {msi}
-$target = {target}
-$log = {log}
-$quotedTarget = '"' + $target + '"'
-$arguments = @(
-  '/i',
-  $msi,
-  '/passive',
-  '/norestart',
-  '/L*v',
-  $log,
-  ('INSTALLFOLDER=' + $quotedTarget),
-  ('INSTALLDIR=' + $quotedTarget),
-  ('TARGETDIR=' + $quotedTarget),
-  ('APPLICATIONFOLDER=' + $quotedTarget)
-)
-$process = Start-Process -FilePath 'msiexec.exe' -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
-exit $process.ExitCode
-"#,
-        msi = quote_ps_arg(&msi_path.to_string_lossy()),
-        target = quote_ps_arg(&install_folder),
-        log = quote_ps_arg(&log_path.to_string_lossy())
-    );
-
-    let output = hidden_command("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
-        .output()
-        .map_err(|error| format!("启动 msiexec 失败：{error}"))?;
-
-    if !output.status.success() {
-        return Err(format!("{}。详细日志：{}", command_error("msiexec", &output), log_path.display()));
-    }
-    remember_msi_install_path(&install_path)?;
-    Ok(())
-}
-
-fn normalize_windows_path(path: &Path) -> PathBuf {
-    let value = path.to_string_lossy();
-    if let Some(stripped) = value.strip_prefix(r"\\?\") {
-        PathBuf::from(stripped)
-    } else {
-        path.to_path_buf()
-    }
-}
-
-fn install_vc_redist_inner(app: &AppHandle) -> Result<(), String> {
+fn install_vc_redist_inner(app: &AppHandle) -> Result<String, String> {
     let work_dir = make_temp_dir("snap_hutao_vc_redist")?;
-    let result = (|| {
-        let installer_path = work_dir.join("vc_redist.x64.exe");
-        download_with_fallback(app, VC_REDIST_X64_URL, &installer_path, 2)?;
-        emit(app, "status", "正在安装 VC++ 运行库...", 1.0);
-        let output = hidden_command(&installer_path)
-            .args(["/install", "/passive", "/norestart"])
-            .output()
-            .map_err(|error| format!("启动 VC++ 安装程序失败：{error}"))?;
-        let code = output.status.code().unwrap_or(-1);
-        if !matches!(code, 0 | 1638 | 3010) {
-            return Err(command_error("VC++ 安装程序", &output));
-        }
-        if code == 3010 {
-            emit(app, "log", "VC++ 运行库安装完成，可能需要重启 Windows 后生效。", 1.0);
-        }
-        Ok(())
-    })();
-    let _ = fs::remove_dir_all(&work_dir);
-    result
+    let installer_path = work_dir.path().join("vc_redist.x64.exe");
+    download_with_fallback(app, VC_REDIST_X64_URL, &installer_path, 2)?;
+    emit(app, "status", "正在安装 VC++ 运行库...", 1.0);
+    let output = hidden_command(&installer_path)
+        .args(["/install", "/passive", "/norestart"])
+        .output()
+        .map_err(|error| format!("启动 VC++ 安装程序失败：{error}"))?;
+    let code = output.status.code().unwrap_or(-1);
+    match code {
+        1641 | 3010 => Ok("VC++ 运行库安装完成，请重启 Windows。".into()),
+        0 => Ok("VC++ 运行库安装完成。".into()),
+        1638 if is_vc_redist_x64_installed() => Ok("已安装 VC++ 运行库。".into()),
+        _ => Err(command_error("VC++ 安装程序", &output)),
+    }
 }
 
-fn download_with_fallback(app: &AppHandle, url: &str, target: &Path, threads: usize) -> Result<(), String> {
+fn download_with_fallback(
+    app: &AppHandle,
+    url: &str,
+    target: &Path,
+    threads: usize,
+) -> Result<(), String> {
     match download_ranged(app, url, target, threads) {
         Ok(()) => Ok(()),
         Err(error) => {
-            emit(app, "log", &format!("分片下载失败，切换兼容模式：{error}"), 0.0);
+            emit(
+                app,
+                "log",
+                &format!("分片下载失败，切换兼容模式：{error}"),
+                0.0,
+            );
             download_stream(app, url, target)
         }
     }
 }
 
-fn download_ranged(app: &AppHandle, url: &str, target: &Path, threads: usize) -> Result<(), String> {
-    fs::create_dir_all(target.parent().unwrap_or_else(|| Path::new("."))).map_err(|error| error.to_string())?;
+fn download_ranged(
+    app: &AppHandle,
+    url: &str,
+    target: &Path,
+    threads: usize,
+) -> Result<(), String> {
+    fs::create_dir_all(target.parent().unwrap_or_else(|| Path::new(".")))
+        .map_err(|error| error.to_string())?;
     let client = Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
@@ -401,11 +370,16 @@ fn download_ranged(app: &AppHandle, url: &str, target: &Path, threads: usize) ->
         .and_then(|value| value.parse::<u64>().ok())
         .ok_or_else(|| "无法获取安装包大小，不能进行分片下载。".to_string())?;
 
-    if total == 0 {
-        return Err("安装包大小为 0。".to_string());
+    if threads == 0 || total < threads as u64 {
+        return Err("文件过小，无法分片下载。".to_string());
     }
 
-    emit(app, "log", &format!("开始 {threads} 线程下载，文件大小 {}", format_size(total)), 0.0);
+    emit(
+        app,
+        "log",
+        &format!("开始 {threads} 线程下载，文件大小 {}", format_size(total)),
+        0.0,
+    );
     emit(app, "status", "正在下载安装包...", 0.0);
 
     let downloaded = Arc::new(Mutex::new(0u64));
@@ -413,13 +387,18 @@ fn download_ranged(app: &AppHandle, url: &str, target: &Path, threads: usize) ->
     let chunk = total / threads as u64;
     for index in 0..threads {
         let start = index as u64 * chunk;
-        let end = if index == threads - 1 { total - 1 } else { start + chunk - 1 };
+        let end = if index == threads - 1 {
+            total - 1
+        } else {
+            start + chunk - 1
+        };
         let part_path = target.with_extension(format!("part{index}"));
         let downloaded = Arc::clone(&downloaded);
         let url = url.to_string();
         handles.push(thread::spawn(move || -> Result<PathBuf, String> {
             let client = Client::builder()
-                .timeout(Duration::from_secs(30))
+                .connect_timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(300))
                 .build()
                 .map_err(|error| error.to_string())?;
             let mut response = client
@@ -429,27 +408,45 @@ fn download_ranged(app: &AppHandle, url: &str, target: &Path, threads: usize) ->
                 .send()
                 .and_then(|response| response.error_for_status())
                 .map_err(|error| error.to_string())?;
-            if response.status().as_u16() != 206 {
+            let expected = format!("bytes {start}-{end}/{total}");
+            if response.status().as_u16() != 206
+                || response
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|h| h.to_str().ok())
+                    != Some(expected.as_str())
+            {
                 return Err("服务器未按 Range 请求返回分片内容。".to_string());
             }
 
             let mut output = File::create(&part_path).map_err(|error| error.to_string())?;
             let mut buffer = [0u8; 256 * 1024];
             loop {
-                let read = response.read(&mut buffer).map_err(|error| error.to_string())?;
+                let read = response
+                    .read(&mut buffer)
+                    .map_err(|error| error.to_string())?;
                 if read == 0 {
                     break;
                 }
-                output.write_all(&buffer[..read]).map_err(|error| error.to_string())?;
-                let mut value = downloaded.lock().map_err(|_| "下载进度锁定失败。".to_string())?;
+                output
+                    .write_all(&buffer[..read])
+                    .map_err(|error| error.to_string())?;
+                let mut value = downloaded
+                    .lock()
+                    .map_err(|_| "下载进度锁定失败。".to_string())?;
                 *value += read as u64;
+            }
+            if output.metadata().map_err(|e| e.to_string())?.len() != end - start + 1 {
+                return Err("下载分片长度不符。".into());
             }
             Ok(part_path)
         }));
     }
 
     loop {
-        let progress = *downloaded.lock().map_err(|_| "下载进度锁定失败。".to_string())?;
+        let progress = *downloaded
+            .lock()
+            .map_err(|_| "下载进度锁定失败。".to_string())?;
         emit(
             app,
             "progress",
@@ -464,9 +461,12 @@ fn download_ranged(app: &AppHandle, url: &str, target: &Path, threads: usize) ->
 
     let mut part_paths = Vec::new();
     for handle in handles {
-        part_paths.push(handle.join().map_err(|_| "下载线程异常退出。".to_string())??);
+        part_paths.push(
+            handle
+                .join()
+                .map_err(|_| "下载线程异常退出。".to_string())??,
+        );
     }
-    part_paths.sort();
 
     let mut output = File::create(target).map_err(|error| error.to_string())?;
     for part_path in &part_paths {
@@ -477,7 +477,9 @@ fn download_ranged(app: &AppHandle, url: &str, target: &Path, threads: usize) ->
 
     let actual_size = target.metadata().map_err(|error| error.to_string())?.len();
     if actual_size != total {
-        return Err(format!("下载文件大小不匹配：期望 {total} 字节，实际 {actual_size} 字节。"));
+        return Err(format!(
+            "下载文件大小不匹配：期望 {total} 字节，实际 {actual_size} 字节。"
+        ));
     }
 
     emit(app, "log", "下载完成", 1.0);
@@ -485,10 +487,12 @@ fn download_ranged(app: &AppHandle, url: &str, target: &Path, threads: usize) ->
 }
 
 fn download_stream(app: &AppHandle, url: &str, target: &Path) -> Result<(), String> {
-    fs::create_dir_all(target.parent().unwrap_or_else(|| Path::new("."))).map_err(|error| error.to_string())?;
+    fs::create_dir_all(target.parent().unwrap_or_else(|| Path::new(".")))
+        .map_err(|error| error.to_string())?;
     emit(app, "status", "正在使用兼容模式下载...", 0.0);
     let client = Client::builder()
-        .timeout(Duration::from_secs(60))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(600))
         .build()
         .map_err(|error| error.to_string())?;
     let mut response = client
@@ -497,72 +501,63 @@ fn download_stream(app: &AppHandle, url: &str, target: &Path) -> Result<(), Stri
         .send()
         .and_then(|response| response.error_for_status())
         .map_err(|error| format!("兼容模式下载失败：{error}"))?;
+    if response.status().as_u16() != 200 {
+        return Err(format!("未返回完整文件：{}", response.status()));
+    }
     let total = response.content_length().unwrap_or(0);
     let mut output = File::create(target).map_err(|error| error.to_string())?;
     let mut downloaded = 0u64;
     let mut buffer = [0u8; 256 * 1024];
     loop {
-        let read = response.read(&mut buffer).map_err(|error| error.to_string())?;
+        let read = response
+            .read(&mut buffer)
+            .map_err(|error| error.to_string())?;
         if read == 0 {
             break;
         }
-        output.write_all(&buffer[..read]).map_err(|error| error.to_string())?;
+        output
+            .write_all(&buffer[..read])
+            .map_err(|error| error.to_string())?;
         downloaded += read as u64;
-        let progress = if total > 0 { downloaded as f64 / total as f64 } else { 0.0 };
+        let progress = if total > 0 {
+            downloaded as f64 / total as f64
+        } else {
+            0.0
+        };
         let message = if total > 0 {
-            format!("已下载 {} / {}", format_size(downloaded), format_size(total))
+            format!(
+                "已下载 {} / {}",
+                format_size(downloaded),
+                format_size(total)
+            )
         } else {
             format!("已下载 {}", format_size(downloaded))
         };
         emit(app, "progress", &message, progress);
     }
-    if target.metadata().map_err(|error| error.to_string())?.len() == 0 {
-        return Err("下载文件为空。".to_string());
+    if downloaded == 0 || (total != 0 && downloaded != total) {
+        return Err("下载文件为空或长度不符。".to_string());
     }
     emit(app, "log", "下载完成", 1.0);
     Ok(())
 }
 
-fn detect_installed_apps() -> InstalledApps {
-    InstalledApps {
-        msi: detect_msi_install(),
+fn detect_installed_apps() -> Result<InstalledApps, String> {
+    Ok(InstalledApps {
+        msi: detect_msi_install()?,
         msix: detect_msix_install(),
-    }
+    })
 }
 
-fn detect_msi_install() -> Option<InstalledInfo> {
-    let script = r#"
-$roots = @(
-  'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
-  'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
-  'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
-)
-$remembered = ''
-try { $remembered = (Get-ItemProperty -Path 'HKCU:\Software\Snap.Hutao.Installer' -Name MSIInstallPath -ErrorAction Stop).MSIInstallPath } catch {}
-$defaultPath = ''
-foreach ($p in @("$env:ProgramFiles\Snap.Hutao", "${env:ProgramFiles(x86)}\Snap.Hutao")) {
-  if ($p -and (Test-Path (Join-Path $p 'Snap.Hutao.exe'))) { $defaultPath = $p; break }
-}
-$items = Get-ItemProperty $roots -ErrorAction SilentlyContinue |
-  Where-Object { $_.DisplayName -and ($_.DisplayName -eq 'Snap.Hutao' -or $_.DisplayName -eq 'Snap Hutao') -and $_.DisplayVersion } |
-  ForEach-Object {
-    $path = $_.InstallLocation
-    if (-not $path -and $_.DisplayIcon) {
-      $icon = $_.DisplayIcon.Trim('"')
-      $idx = $icon.ToLowerInvariant().IndexOf('.exe')
-      if ($idx -ge 0) { $path = Split-Path $icon.Substring(0, $idx + 4) -Parent }
+fn detect_msi_install() -> Result<Option<InstalledInfo>, String> {
+    let output = run_powershell_script(include_str!("detect-msi.ps1"))
+        .map_err(|e| format!("Windows Installer 检测失败：{e}"))?;
+    if output.is_empty() {
+        return Ok(None);
     }
-    if (-not $path) { $path = $remembered }
-    if (-not $path) { $path = $defaultPath }
-    if (-not $path) { $path = '' }
-    [pscustomobject]@{ packageType='msi'; version=[string]$_.DisplayVersion; installPath=[string]$path }
-  }
-$selected = $items | Sort-Object Version -Descending | Select-Object -First 1
-if ($selected) { $selected | ConvertTo-Json -Compress }
-"#;
-    let output = run_powershell_script(script).ok()?;
-    if output.trim().is_empty() { return None; }
-    serde_json::from_str(&output).ok()
+    serde_json::from_str(&output)
+        .map(Some)
+        .map_err(|e| format!("无法读取 MSI 安装信息：{e}"))
 }
 
 fn detect_msix_install() -> Option<InstalledInfo> {
@@ -579,7 +574,9 @@ if ($pkg) {
 }
 "#;
     let output = run_powershell_script(script).ok()?;
-    if output.trim().is_empty() { return None; }
+    if output.trim().is_empty() {
+        return None;
+    }
     serde_json::from_str(&output).ok()
 }
 
@@ -602,31 +599,32 @@ foreach ($path in $paths) {
         .unwrap_or(false)
 }
 
-fn remember_msi_install_path(path: &Path) -> Result<(), String> {
-    let script = format!(
-        "New-Item -Path 'HKCU:\\Software\\Snap.Hutao.Installer' -Force | Out-Null; Set-ItemProperty -Path 'HKCU:\\Software\\Snap.Hutao.Installer' -Name MSIInstallPath -Value {}",
-        quote_ps_arg(&path.to_string_lossy())
-    );
-    run_powershell_script(&script).map(|_| ())
-}
-
-fn run_powershell_args(args: &[&str]) -> Result<String, String> {
-    let script = args.iter().map(|arg| quote_ps_arg(arg)).collect::<Vec<_>>().join(" ");
-    run_powershell_script(&script)
-}
-
 fn run_powershell_script(script: &str) -> Result<String, String> {
+    run_script(script, &[])
+}
+
+fn run_script(script: &str, env: &[(&str, &Path)]) -> Result<String, String> {
     let script = format!(
-        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; {script}"
+        "$ErrorActionPreference='Stop'; [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); {script}"
     );
-    let output = hidden_command("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+    let mut command = hidden_command(system_program(r"WindowsPowerShell\v1.0\powershell.exe"));
+    for (name, path) in env {
+        command.env(name, path);
+    }
+    let output = command
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()
         .map_err(|error| format!("启动 PowerShell 失败：{error}"))?;
     if !output.status.success() {
         return Err(command_error("PowerShell", &output));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn system_program(name: &str) -> PathBuf {
+    PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+        .join("System32")
+        .join(name)
 }
 
 fn hidden_command<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
@@ -680,14 +678,11 @@ fn find_file_with_extension(root: &Path, extension: &str) -> Option<PathBuf> {
     None
 }
 
-fn make_temp_dir(prefix: &str) -> Result<PathBuf, String> {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| error.to_string())?
-        .as_millis();
-    let path = std::env::temp_dir().join(format!("{prefix}_{millis}"));
-    fs::create_dir_all(&path).map_err(|error| error.to_string())?;
-    Ok(path)
+fn make_temp_dir(prefix: &str) -> Result<tempfile::TempDir, String> {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir()
+        .map_err(|e| format!("创建临时目录失败：{e}"))
 }
 
 fn make_temp_file_path(prefix: &str, extension: &str) -> Result<PathBuf, String> {
@@ -699,15 +694,14 @@ fn make_temp_file_path(prefix: &str, extension: &str) -> Result<PathBuf, String>
 }
 
 fn default_install_dir() -> String {
-    std::env::var("LOCALAPPDATA")
-        .map(|value| PathBuf::from(value).join("Snap.Hutao").to_string_lossy().to_string())
+    std::env::var("ProgramFiles")
+        .map(|value| {
+            PathBuf::from(value)
+                .join("Snap.Hutao")
+                .to_string_lossy()
+                .to_string()
+        })
         .unwrap_or_else(|_| "C:\\Program Files\\Snap.Hutao".to_string())
-}
-
-fn format_msi_directory_property(path: &Path) -> String {
-    path.to_string_lossy()
-        .trim_end_matches(['\\', '/'])
-        .to_string()
 }
 
 fn format_size(size: u64) -> String {
@@ -721,22 +715,18 @@ fn format_size(size: u64) -> String {
     format!("{size} B")
 }
 
-fn version_key(version: &str) -> Vec<u32> {
-    version
+fn version_key(version: &str) -> Option<[u32; 4]> {
+    let mut value = [0; 4];
+    let version = version.trim();
+    for (i, part) in version
+        .strip_prefix(['v', 'V'])
+        .unwrap_or(version)
         .split('.')
-        .map(|part| part.parse::<u32>().unwrap_or(0))
-        .collect()
-}
-
-fn quote_ps_arg(value: &str) -> String {
-    if value
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '\\' | ':' | '.' | '-' | '_' | '/'))
+        .enumerate()
     {
-        value.to_string()
-    } else {
-        format!("'{}'", value.replace('\'', "''"))
+        *value.get_mut(i)? = part.parse().ok()?;
     }
+    Some(value)
 }
 
 fn is_running_as_admin() -> bool {
@@ -751,6 +741,14 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if INSTALLING.load(Ordering::Acquire) {
+                    api.prevent_close();
+                    let _ = window.emit("install-close-blocked", ());
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             refresh_packages,
